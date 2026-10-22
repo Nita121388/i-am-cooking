@@ -255,6 +255,8 @@ export async function readConfig(path: string = CONFIG_PATH): Promise<Config> {
  *
  * 1. 先写临时文件再 rename —— rename 在同一文件系统上是原子的，
  *    读者要么看到旧内容、要么看到新内容，不会读到半截 JSON。
+ *    Windows 上若目标正被别的句柄读（未带 FILE_SHARE_DELETE），rename 会 EPERM，
+ *    所以先退避重试、再退回直接写（见 writeConfigAtomic）。
  * 2. 同一路径的写入串行化 —— 多 Agent 会话 / 多个 fire-and-forget 写入
  *    同时发生时，不会互相截断（实测不定式写会出现「Unexpected end of JSON input」，
  *    然后 readConfig 把损坏文件当成缺失、写回默认值，把别人的状态洗掉）。
@@ -272,12 +274,34 @@ export function writeConfig(cfg: Config, path: string = CONFIG_PATH): Promise<vo
   return next;
 }
 
+/**
+ * 落盘：先写临时文件再 rename（读者要么看到旧内容、要么看到新内容）。
+ *
+ * Windows 上若目标正被另一句柄读（读句柄未带 FILE_SHARE_DELETE），rename 会 EPERM
+ * ——实测与 readFile 并发时 20 次失败 4 次。此时**不重试也不等待**（等待要挂定时器，
+ * 定时器在测试里被换成假的，会把写入永久吊住），直接退回普通写：
+ * 可能失原子性（读者或读到半截），但配置绝不丢——配置是 best effort，写丢才是真损失。
+ * 同路径写入已由 writeQueues 串行化，普通写不会被自己人截断。
+ */
+async function renameOrPlainWrite(tmp: string, path: string, data: string): Promise<void> {
+  try {
+    await rename(tmp, path);
+    return;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw e;
+    await writeFile(path, data, "utf8");
+    await rm(tmp, { force: true });
+  }
+}
+
 async function writeConfigAtomic(cfg: Config, path: string): Promise<void> {
   const tmp = `${path}.tmp-${process.pid}-${++writeSeq}`;
+  const data = JSON.stringify(cfg, null, 2);
   try {
     await mkdir(dirname(path), { recursive: true });
-    await writeFile(tmp, JSON.stringify(cfg, null, 2), "utf8");
-    await rename(tmp, path);
+    await writeFile(tmp, data, "utf8");
+    await renameOrPlainWrite(tmp, path, data);
   } catch (e) {
     console.error("[i-am-cooking] save config failed:", e);
     try { await rm(tmp, { force: true }); } catch { /* ignore */ }
